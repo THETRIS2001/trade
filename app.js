@@ -138,6 +138,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Nascondi le sezioni
         additionalValuesSection.style.display = 'none';
         resultsSection.style.display = 'none';
+        clearLog();
     });
     
     // Event listener per i tab
@@ -2997,9 +2998,8 @@ function handleFiles(files) {
     
     const file = files[0];
     const fileExtension = file.name.split('.').pop().toLowerCase();
-    
-    if (fileExtension !== 'xlsx' && fileExtension !== 'xls') {
-        alert('Per favore, seleziona un file Excel (.xlsx o .xls)');
+    if (!["xlsx","xls","pdf"].includes(fileExtension)) {
+        alert('Seleziona un file Excel (.xlsx/.xls) o PDF (.pdf)');
         return;
     }
     
@@ -3067,11 +3067,198 @@ function handleFiles(files) {
                 // Reset dei valori aggiuntivi quando si elabora un nuovo file
                 additionalValues = [];
                 
-                // Elabora il file Excel direttamente senza mostrare il loading overlay
-                processExcelFile(window.selectedFile);
+                const ext = fileExtension;
+                if (ext === 'pdf') {
+                    const logCont = document.getElementById('log-container');
+                    if (logCont) logCont.style.display = 'block';
+                    convertPdfToExcel(window.selectedFile);
+                } else {
+                    processExcelFile(window.selectedFile);
+                }
             }, 800);
         }
     }, 50);
+}
+
+function appendLog(msg) {
+    const el = document.getElementById('conversion-log');
+    if (!el) return;
+    el.textContent += (el.textContent ? '\n' : '') + msg;
+    el.scrollTop = el.scrollHeight;
+}
+
+function clearLog() {
+    const el = document.getElementById('conversion-log');
+    const cont = document.getElementById('log-container');
+    if (el) el.textContent = '';
+    if (cont) cont.style.display = 'none';
+}
+
+async function convertPdfToExcel(file) {
+    try {
+        appendLog('Inizio conversione PDF → Excel');
+        const buf = await file.arrayBuffer();
+        const doc = await pdfjsLib.getDocument({ data: buf }).promise;
+        appendLog('Pagine: ' + doc.numPages);
+        let lines = [];
+        for (let p = 1; p <= doc.numPages; p++) {
+            const page = await doc.getPage(p);
+            const content = await page.getTextContent();
+            const pageLines = extractLines(content);
+            lines = lines.concat(pageLines);
+            appendLog('Pagina ' + p + ' analizzata');
+        }
+        const rows = parseTransactionsFromLines(lines);
+        appendLog('Transazioni trovate: ' + rows.length);
+        const wsData = [["DATA","TIPO","DESCRIZIONE","IN ENTRATA","IN USCITA","SALDO"], ...rows];
+        const ws = XLSX.utils.aoa_to_sheet(wsData);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Transazioni');
+        const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+        const outFile = new File([out], 'estratto_conto_from_pdf.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        appendLog('Esportazione completata: estratto_conto_from_pdf.xlsx');
+        processExcelFile(outFile);
+    } catch (e) {
+        appendLog('Errore: ' + (e && e.message ? e.message : String(e)));
+        alert('Errore durante la conversione del PDF.');
+    }
+}
+
+function extractLines(content) {
+    const groups = {};
+    for (const item of content.items) {
+        const y = Math.round(item.transform[5]);
+        const x = item.transform[4];
+        if (!groups[y]) groups[y] = [];
+        groups[y].push({ x, str: item.str });
+    }
+    const ys = Object.keys(groups).map(Number).sort((a, b) => b - a);
+    const lines = [];
+    for (const y of ys) {
+        const parts = groups[y].sort((a, b) => a.x - b.x).map(i => i.str.trim()).filter(Boolean);
+        if (parts.length) lines.push(parts.join(' '));
+    }
+    return lines;
+}
+
+function parseTransactionsFromLines(lines) {
+    const dateRe = /^\d{1,2}\s\w{3}$/i;
+    const yearRe = /^\d{4}$/;
+    const moneyRe = /\d[\d\.]*,\d{2}\s?€/g;
+    const rows = [];
+    const seen = new Set();
+    let current = null;
+    function norm(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+    function isDate(s) { return dateRe.test(String(s || '').trim()); }
+    function isYear(s) { return yearRe.test(String(s || '').trim()); }
+    for (let i = 0; i < lines.length; i++) {
+        const line = norm(lines[i]);
+        if (isDate(line)) {
+            if (current) {
+                const data = formatDate(current.dayMonth, current.year || '');
+                const tipoRaw = norm(current.tipoParts.join(' '));
+                const tipoIt = tipoToCategory(tipoRaw);
+                const descr = norm(current.descrParts.join(' '));
+                const key = [data, tipoRaw.toLowerCase(), descr.toLowerCase(), norm(current.entrata), norm(current.uscita), norm(current.saldo)].join('|');
+                if (!seen.has(key)) {
+                    rows.push([data, tipoIt, descr, current.entrata || '', current.uscita || '', current.saldo || '']);
+                    seen.add(key);
+                }
+            }
+            current = { dayMonth: line, tipoParts: [], descrParts: [], entrata: '', uscita: '', saldo: '', year: '' };
+            continue;
+        }
+        if (!current) continue;
+        if (isYear(line)) { current.year = line; continue; }
+        const amts = line.match(moneyRe) || [];
+        const clean = norm(line.replace(moneyRe, ''));
+        if (clean) {
+            const lower = clean.toLowerCase();
+            if (/(buy trade|sell trade|savings plan execution|your interest payment|your saveback payment|warrant exercise for)/i.test(lower)) {
+                current.tipoParts.push(clean);
+            } else {
+                current.descrParts.push(clean);
+            }
+        }
+        if (amts.length >= 2) {
+            const first = amts[0].trim();
+            const last = amts[amts.length - 1].trim();
+            if (!current.saldo) current.saldo = last;
+            const dirn = directionByKeywords(current.tipoParts.join(' '), current.descrParts.join(' '));
+            if (dirn === 'USCITA') {
+                if (!current.uscita) current.uscita = first;
+            } else {
+                if (!current.entrata) current.entrata = first;
+            }
+        } else if (amts.length === 1) {
+            const amt = amts[0].trim();
+            const dirn = directionByKeywords(current.tipoParts.join(' '), current.descrParts.join(' '));
+            if (dirn === 'USCITA') {
+                if (!current.uscita) current.uscita = amt; else if (!current.entrata) current.entrata = amt;
+            } else {
+                if (!current.entrata) current.entrata = amt; else if (!current.uscita) current.uscita = amt;
+            }
+        }
+        const next = norm(lines[i + 1] || '');
+        if (next && isDate(next)) {
+            const data = formatDate(current.dayMonth, current.year || '');
+            const tipoRaw = norm(current.tipoParts.join(' '));
+            const tipoIt = tipoToCategory(tipoRaw);
+            const descr = norm(current.descrParts.join(' '));
+            const key = [data, tipoRaw.toLowerCase(), descr.toLowerCase(), norm(current.entrata), norm(current.uscita), norm(current.saldo)].join('|');
+            if (!seen.has(key)) {
+                rows.push([data, tipoIt, descr, current.entrata || '', current.uscita || '', current.saldo || '']);
+                seen.add(key);
+            }
+            current = null;
+        }
+    }
+    if (current) {
+        const data = formatDate(current.dayMonth, current.year || '');
+        const tipoRaw = norm(current.tipoParts.join(' '));
+        const tipoIt = tipoToCategory(tipoRaw);
+        const descr = norm(current.descrParts.join(' '));
+        const key = [data, tipoRaw.toLowerCase(), descr.toLowerCase(), norm(current.entrata), norm(current.uscita), norm(current.saldo)].join('|');
+        if (!seen.has(key)) {
+            rows.push([data, tipoIt, descr, current.entrata || '', current.uscita || '', current.saldo || '']);
+            seen.add(key);
+        }
+    }
+    return rows;
+}
+
+function formatDate(dayMonth, year) {
+    const MONTH_MAP = {
+        'gen': '01', 'jan': '01', 'feb': '02', 'mar': '03',
+        'apr': '04', 'apr.': '04', 'mag': '05', 'may': '05',
+        'giu': '06', 'jun': '06', 'lug': '07', 'jul': '07',
+        'ago': '08', 'aug': '08', 'set': '09', 'sep': '09', 'sept': '09',
+        'ott': '10', 'oct': '10', 'nov': '11', 'dic': '12', 'dec': '12'
+    };
+    const parts = String(dayMonth || '').split(' ');
+    if (parts.length < 2) return String(dayMonth || '') + ' ' + String(year || '');
+    const day = String(parts[0]).padStart(2, '0');
+    let mon = String(parts[1]).toLowerCase().replace(/\.$/, '');
+    const monNum = MONTH_MAP[mon];
+    if (monNum) return `${day}/${monNum}/${year}`;
+    return String(dayMonth || '') + ' ' + String(year || '');
+}
+
+function directionByKeywords(tipo, descr) {
+    const text = `${String(tipo || '')} ${String(descr || '')}`.toLowerCase();
+    const USCITA_KW = ["buy trade", "savings plan execution"];
+    const ENTRATA_KW = ["sell trade", "your interest payment", "warrant exercise for", "your saveback payment"];
+    if (USCITA_KW.some(kw => text.includes(kw))) return 'USCITA';
+    if (ENTRATA_KW.some(kw => text.includes(kw))) return 'ENTRATA';
+    return null;
+}
+
+function tipoToCategory(tipoRaw) {
+    const t = String(tipoRaw || '').toLowerCase();
+    if (/(buy trade|sell trade|savings plan execution|warrant exercise for)/.test(t)) return 'Commercio';
+    if (/your interest payment/.test(t)) return 'Pagamento degli interessi';
+    if (/your saveback payment/.test(t)) return 'Premio';
+    return 'Redditi';
 }
 
 // Aggiungo la funzione handleHeaderClick all'inizio del file, sotto il listener DOMContentLoaded

@@ -23,9 +23,9 @@
                             <div class="excel-logo-container">
                                 <img src="logo.png" alt="Excel Logo" class="excel-logo">
                             </div>
-                            <h3>Carica il tuo file Excel</h3>
+                            <h3>Carica il tuo file Excel o PDF</h3>
                             <p>Trascina qui il file o clicca per selezionare</p>
-                            <input type="file" id="file-input" accept=".xlsx, .xls" hidden>
+                            <input type="file" id="file-input" accept=".xlsx, .xls, .pdf" hidden>
                             <button class="upload-btn" id="select-file-btn">Seleziona File</button>
                         </div>
                         <div class="upload-progress">
@@ -33,6 +33,10 @@
                                 <div class="progress-bar-fill"></div>
                             </div>
                             <p class="progress-text">0%</p>
+                        </div>
+                        <div class="log-container" id="log-container" style="display:none; margin-top: 12px;">
+                            <h3 style="margin-bottom:6px;">Log conversione</h3>
+                            <pre id="conversion-log" style="max-height:220px; overflow:auto; background:#f5f7fa; padding:10px; border:1px solid #e1e7ef; border-radius:8px;"></pre>
                         </div>
                     </div>
                     <div class="file-info" id="file-info" style="display: none;">
@@ -528,8 +532,10 @@
 
     <!-- Script esterni -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <script>try{pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';}catch(e){console.warn('pdf.js worker non inizializzato:',e);}</script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.2/papaparse.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="app.js"></script>
 </body>
-</html> 
+</html>
