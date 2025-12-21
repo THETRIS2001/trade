@@ -3002,6 +3002,7 @@ function handleFiles(files) {
         alert('Seleziona un file Excel (.xlsx/.xls) o PDF (.pdf)');
         return;
     }
+    clearLog();
     
     // Otteniamo i riferimenti agli elementi DOM necessari
     const fileName = document.getElementById('file-name');
@@ -3096,32 +3097,95 @@ function clearLog() {
 
 async function convertPdfToExcel(file) {
     try {
-        appendLog('Inizio conversione PDF → Excel');
-        const buf = await file.arrayBuffer();
-        const doc = await pdfjsLib.getDocument({ data: buf }).promise;
-        appendLog('Pagine: ' + doc.numPages);
-        let lines = [];
-        for (let p = 1; p <= doc.numPages; p++) {
-            const page = await doc.getPage(p);
-            const content = await page.getTextContent();
-            const pageLines = extractLines(content);
-            lines = lines.concat(pageLines);
-            appendLog('Pagina ' + p + ' analizzata');
+        const url = getPdfBackendBaseUrl();
+        if (!url) {
+            appendLog('Backend non configurato. Aggiungi ?backend=https://TUO_BACKEND all’URL del sito.');
+            alert('Backend PDF non configurato.');
+            return;
         }
-        const rows = parseTransactionsFromLines(lines);
-        appendLog('Transazioni trovate: ' + rows.length);
-        const wsData = [["DATA","TIPO","DESCRIZIONE","IN ENTRATA","IN USCITA","SALDO"], ...rows];
-        const ws = XLSX.utils.aoa_to_sheet(wsData);
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, ws, 'Transazioni');
-        const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
-        const outFile = new File([out], 'estratto_conto_from_pdf.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-        appendLog('Esportazione completata: estratto_conto_from_pdf.xlsx');
-        processExcelFile(outFile);
+        if (window.location.protocol === 'https:' && /^http:\/\//i.test(url)) {
+            appendLog('Backend in HTTP non raggiungibile da pagina HTTPS (mixed content). Usa un backend HTTPS o apri il sito in HTTP/locale.');
+            alert('Backend PDF in HTTP bloccato (mixed content).');
+            return;
+        }
+
+        appendLog('Caricamento PDF al backend...');
+        const form = new FormData();
+        form.append('pdf_file', file, file.name);
+        const startRes = await fetch(url + '/api/convert/start', { method: 'POST', body: form });
+        if (!startRes.ok) {
+            const txt = await startRes.text();
+            appendLog('Errore avvio conversione: ' + txt);
+            alert('Errore avvio conversione PDF.');
+            return;
+        }
+        const startJson = await startRes.json();
+        const jobId = startJson.job_id;
+        appendLog('Conversione avviata. Job: ' + jobId);
+
+        await new Promise((resolve) => {
+            const es = new EventSource(url + '/api/convert/logs/' + jobId);
+            es.onmessage = (ev) => {
+                try {
+                    const payload = JSON.parse(ev.data);
+                    if (payload && payload.message) appendLog(payload.message);
+                } catch {
+                    appendLog(ev.data);
+                }
+            };
+            es.addEventListener('done', async (ev) => {
+                es.close();
+                try {
+                    const payload = JSON.parse(ev.data);
+                    if (payload.status !== 'done') {
+                        appendLog('Errore conversione: ' + (payload.error || 'Errore sconosciuto'));
+                        alert('Errore durante la conversione del PDF.');
+                        resolve();
+                        return;
+                    }
+                    appendLog('Download Excel dal backend...');
+                    const res = await fetch(url + '/api/convert/result/' + jobId);
+                    if (!res.ok) {
+                        appendLog('Errore download Excel.');
+                        alert('Errore download Excel.');
+                        resolve();
+                        return;
+                    }
+                    const blob = await res.blob();
+                    const outFile = new File([blob], 'estratto_conto.xlsx', { type: blob.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                    appendLog('Excel pronto. Avvio analisi...');
+                    processExcelFile(outFile);
+                    resolve();
+                } catch (e) {
+                    appendLog('Errore: ' + (e && e.message ? e.message : String(e)));
+                    alert('Errore durante la conversione del PDF.');
+                    resolve();
+                }
+            });
+            es.onerror = () => {
+                es.close();
+                appendLog('Errore connessione log.');
+                alert('Errore connessione al backend.');
+                resolve();
+            };
+        });
     } catch (e) {
         appendLog('Errore: ' + (e && e.message ? e.message : String(e)));
         alert('Errore durante la conversione del PDF.');
     }
+}
+
+function getPdfBackendBaseUrl() {
+    const qs = new URLSearchParams(window.location.search);
+    const fromQuery = (qs.get('backend') || '').trim();
+    if (fromQuery) return fromQuery.replace(/\/+$/, '');
+    if (window.location.protocol === 'file:') {
+        return 'http://127.0.0.1:8000';
+    }
+    if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+        return 'http://127.0.0.1:8000';
+    }
+    return '';
 }
 
 function extractLines(content) {
